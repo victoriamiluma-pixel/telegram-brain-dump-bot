@@ -1,7 +1,7 @@
 {
   "name": "telegram-brain-dump-bot",
-  "version": "1.0.0",
-  "description": "Telegram bot that turns voice-memo brain dumps into Notion tasks",
+  "version": "2.0.0",
+  "description": "Telegram bot that turns voice-memo brain dumps into rows in a Google Sheet, with a daily morning summary and mark-as-done buttons",
   "main": "server.js",
   "type": "commonjs",
   "scripts": {
@@ -11,7 +11,6 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
-    "@notionhq/client": "^2.2.15",
     "axios": "^1.7.7",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",

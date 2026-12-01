@@ -4,24 +4,13 @@ const OpenAI = require("openai");
 const { toFile } = require("openai");
 
 // Groq's API is compatible with OpenAI's client libraries, so we just point
-// the OpenAI SDK at Groq's endpoint instead.
+// the OpenAI SDK at Groq's endpoint. Free tier, no credit card.
 const groq = new OpenAI({
   apiKey: process.env.GROQ_API_KEY,
   baseURL: "https://api.groq.com/openai/v1",
 });
 
-// Zona horaria para interpretar "hoy", "mañana", "el lunes", etc.
-const TIMEZONE = process.env.BOT_TIMEZONE || "America/Argentina/Buenos_Aires";
-
-// Idioma y vocabulario para Whisper. El vocabulario ayuda a transcribir bien
-// nombres propios (clientes, marcas, personas). Se puede ampliar desde Render.
-const WHISPER_LANGUAGE = process.env.WHISPER_LANGUAGE || "es";
-const WHISPER_PROMPT =
-  process.env.WHISPER_PROMPT ||
-  "Miluma, Sodimac, Easy, Tehuelche, Carrefour, Cotto, Kaizen, Klasman, Landiner, " +
-    "Full Grow, Roots, GMG, Cogoshop, Mercado Libre, bobinas, pallets, viveros.";
-
-const PRIORITIES = ["Alta", "Media", "Baja"];
+const TIMEZONE = "America/Argentina/Buenos_Aires";
 
 function isTransientNetworkError(err) {
   const code = err && (err.code || (err.cause && err.cause.code));
@@ -41,14 +30,11 @@ function isTransientNetworkError(err) {
 async function transcribeAudio(filePath, attempt = 1) {
   const MAX_ATTEMPTS = 3;
   try {
-    // Buffered upload (not a stream): streaming triggered intermittent ECONNRESET on some hosts.
     const buffer = fs.readFileSync(filePath);
     const file = await toFile(buffer, path.basename(filePath));
     const transcription = await groq.audio.transcriptions.create({
       file,
       model: "whisper-large-v3-turbo",
-      language: WHISPER_LANGUAGE,
-      prompt: WHISPER_PROMPT,
     });
     return transcription.text;
   } catch (err) {
@@ -60,93 +46,65 @@ async function transcribeAudio(filePath, attempt = 1) {
   }
 }
 
-// --- Fechas en la zona horaria local -------------------------------------
-
-function localDateParts(date) {
-  const ymd = new Intl.DateTimeFormat("en-CA", {
+/**
+ * Today's date in Argentina (not the server's UTC date, which is already
+ * "tomorrow" after 21:00 in Buenos Aires).
+ * @returns {{iso: string, weekday: string}} e.g. {iso: "2026-12-01", weekday: "martes"}
+ */
+function todayInArgentina(now = new Date()) {
+  const iso = new Intl.DateTimeFormat("en-CA", {
     timeZone: TIMEZONE,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(date); // YYYY-MM-DD
-  const weekday = new Intl.DateTimeFormat("es-AR", { timeZone: TIMEZONE, weekday: "long" }).format(date);
-  return { ymd, weekday };
+  }).format(now);
+  const weekday = new Intl.DateTimeFormat("es-AR", {
+    timeZone: TIMEZONE,
+    weekday: "long",
+  }).format(now);
+  return { iso, weekday };
 }
 
-/** Hoy en la zona local, como YYYY-MM-DD. */
-function todayLocal(now = new Date()) {
-  return localDateParts(now).ymd;
-}
-
-/**
- * Calendario de los próximos 21 días ("martes 2026-09-22", ...). Se lo pasamos
- * al modelo para que no tenga que calcular qué fecha cae cada día de la semana,
- * que es donde se equivocaba (ej.: "lunes 20/09", que fue domingo).
- */
-function upcomingCalendar(now = new Date(), days = 21) {
-  const lines = [];
-  for (let i = 0; i < days; i++) {
-    const d = new Date(now.getTime() + i * 24 * 60 * 60 * 1000);
-    const { ymd, weekday } = localDateParts(d);
-    const label = i === 0 ? " (hoy)" : i === 1 ? " (mañana)" : "";
-    lines.push(`${weekday} ${ymd}${label}`);
-  }
-  return lines.join("\n");
-}
-
-function validDate(value) {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
-}
-
-function cleanText(value) {
-  return value ? String(value).trim() : "";
-}
+const AMBITOS = ["Miluma", "Personal"];
 
 /**
- * Given a raw transcript (a rambling brain dump), extract a list of
- * distinct, actionable tasks as structured JSON.
+ * Turn a rambling voice-memo transcript into a clean list of tasks.
+ * @param {string} transcript
+ * @returns {Promise<Array<{title: string, ambito: "Miluma"|"Personal", due_date: string|null}>>}
  */
 async function extractTasks(transcript) {
-  const now = new Date();
-  const { ymd: today, weekday } = localDateParts(now);
-
-  const systemPrompt =
-    "You turn rambling voice-memo brain dumps from a busy executive into a clean list of " +
-    "actionable tasks for a team's task tracker. Rules:\n" +
-    "- Extract every distinct action item, decision-to-follow-up-on, or thing to delegate.\n" +
-    "- Ignore filler, greetings, and pure venting with no actionable content.\n" +
-    "- Merge sentences that describe the same single task; don't split one task into many.\n" +
-    "- Write each title as a short, clear imperative phrase.\n" +
-    "- Write the title and description in the SAME language as the transcript. Do not translate.\n" +
-    "- Put extra context, names, numbers, or nuance in 'description'.\n" +
-    `- Today is ${weekday} ${today} (timezone ${TIMEZONE}). To resolve relative dates ` +
-    "('mañana', 'el lunes', 'la semana que viene'), look the day up in this calendar instead of " +
-    "calculating it:\n" +
-    upcomingCalendar(now) +
-    "\n" +
-    "- 'due_date': a deadline (e.g. 'antes del 30', 'para el viernes'). 'planned_date': the day the " +
-    "speaker says they will DO it (e.g. 'mañana lo llamo', 'el lunes reviso'). Fill each ONLY if the " +
-    "transcript says it explicitly; otherwise null. Never invent a default date.\n" +
-    "- 'priority': 'Alta', 'Media' or 'Baja' ONLY if urgency or importance is explicit " +
-    "('urgente', 'lo más importante', 'cuando puedas'); otherwise null.\n" +
-    "- 'delegated_to': if the task is asking someone else to do something ('pedirle a Juan', " +
-    "'que Mauricio mande'), the person's name; otherwise null.\n" +
-    "- 'needs_review': true if you are unsure about a name, a word, a number or what the task means " +
-    "(likely transcription error, ambiguous amount, conflicting data). Then explain the doubt in " +
-    "'review_note' (same language as the transcript). Do not guess silently.\n" +
-    "- If there are no actionable tasks at all, return an empty tasks array.\n" +
-    'Respond ONLY with JSON of the shape: {"tasks": [{"title": "...", "description": "...", ' +
-    '"due_date": "YYYY-MM-DD or null", "planned_date": "YYYY-MM-DD or null", ' +
-    '"priority": "Alta|Media|Baja or null", "delegated_to": "name or null", ' +
-    '"needs_review": false, "review_note": "text or null"}]}';
+  const today = todayInArgentina();
 
   const completion = await groq.chat.completions.create({
     model: "openai/gpt-oss-120b",
     temperature: 0,
     response_format: { type: "json_object" },
     messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: transcript },
+      {
+        role: "system",
+        content:
+          "You turn rambling voice-memo brain dumps from the president of a company into a clean list " +
+          "of tasks. He talks fast, jumps between topics, repeats himself and sometimes changes his mind. Rules:\n" +
+          "- Extract every distinct action item, follow-up, call to make, thing to decide or thing to delegate.\n" +
+          "- Do NOT invent tasks or details that were not said. Ignore filler, greetings and venting with no action.\n" +
+          "- If he repeats himself, keep one task. If he corrects or cancels something later in the same audio, keep only the final version.\n" +
+          "- If he says he already did something, do not create a task for it.\n" +
+          "- Write each title as a short, clear phrase (max about 12 words) that makes sense on its own, " +
+          "keeping names, places and numbers (e.g. 'Llamar a Pérez por la factura de octubre').\n" +
+          "- Write titles in the SAME language as the transcript (usually Spanish). Do not translate.\n" +
+          "- scope: 'Miluma' for anything about the company's business (clients, nurseries/viveros, suppliers, " +
+          "stock, production, staff, sales, company finances, meetings, analysis); 'Personal' for his private life " +
+          "(family, health, home, personal errands, personal finances, leisure). If unsure, use 'Miluma'.\n" +
+          "- due_date: ONLY when he explicitly gives a day or deadline ('hoy', 'mañana', 'el viernes', 'antes del 15', 'el 3 de diciembre'). " +
+          "Resolve it to YYYY-MM-DD. Do NOT infer a date from urgency words like 'urgente' or vague phrases like 'esta semana' or 'cuando puedas' (use null). " +
+          `Today is ${today.weekday} ${today.iso} (Argentina time); a weekday name means its next occurrence after today.\n` +
+          "- If there are no actionable tasks at all, return an empty tasks array.\n" +
+          'Respond ONLY with JSON of the shape: {"tasks": [{"title": "...", "scope": "Miluma or Personal", "due_date": "YYYY-MM-DD or null"}]}',
+      },
+      {
+        role: "user",
+        content: transcript,
+      },
     ],
   });
 
@@ -158,25 +116,17 @@ async function extractTasks(transcript) {
     throw new Error(`Failed to parse task extraction JSON: ${err.message}\nRaw: ${raw}`);
   }
 
-  if (!Array.isArray(parsed.tasks)) {
+  if (!parsed || !Array.isArray(parsed.tasks)) {
     return [];
   }
 
   return parsed.tasks
     .filter((t) => t && t.title && String(t.title).trim().length > 0)
-    .map((t) => {
-      const needsReview = t.needs_review === true;
-      return {
-        title: cleanText(t.title),
-        description: cleanText(t.description),
-        due_date: validDate(t.due_date),
-        planned_date: validDate(t.planned_date),
-        priority: PRIORITIES.includes(t.priority) ? t.priority : null,
-        delegated_to: cleanText(t.delegated_to) || null,
-        needs_review: needsReview,
-        review_note: needsReview ? cleanText(t.review_note) || null : null,
-      };
-    });
+    .map((t) => ({
+      title: String(t.title).trim().slice(0, 300),
+      ambito: AMBITOS.includes(t.scope) ? t.scope : "Miluma",
+      due_date: t.due_date && /^\d{4}-\d{2}-\d{2}$/.test(t.due_date) ? t.due_date : null,
+    }));
 }
 
-module.exports = { transcribeAudio, extractTasks, todayLocal, upcomingCalendar, TIMEZONE };
+module.exports = { transcribeAudio, extractTasks, todayInArgentina };

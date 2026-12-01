@@ -1,8 +1,6 @@
 require("dotenv").config();
 
-// Some cloud hosts (Railway included) have flaky outbound IPv6 routing while
-// IPv4 works fine. Force Node to try IPv4 first to avoid connection resets
-// on outbound HTTPS requests (e.g. to api.openai.com).
+// Some cloud hosts have flaky outbound IPv6 routing while IPv4 works fine.
 require("dns").setDefaultResultOrder("ipv4first");
 
 const fs = require("fs");
@@ -14,27 +12,21 @@ const express = require("express");
 const axios = require("axios");
 const TelegramBot = require("node-telegram-bot-api");
 
-const { transcribeAudio, extractTasks, todayLocal } = require("./ai");
-const { createTask, getDailySummary } = require("./notion");
+const { transcribeAudio, extractTasks } = require("./ai");
+const sheets = require("./sheets");
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-// Comma-separated list of Telegram user IDs allowed to use the bot (e.g. you + your boss).
+// Comma-separated Telegram user IDs allowed to use the bot (the president + his assistant).
 const ALLOWED_USER_IDS = new Set(
   (process.env.TELEGRAM_ALLOWED_USER_IDS || "")
     .split(",")
     .map((id) => id.trim())
     .filter(Boolean)
 );
+// The assistant: gets an alert whenever something fails or an audio has no clear tasks.
+const ADMIN_ID = (process.env.TELEGRAM_ADMIN_USER_ID || "").trim();
+const ASSISTANT_NAME = process.env.ASSISTANT_NAME || "Victoria";
 const PORT = process.env.PORT || 3000;
-
-// Resumen diario: a quién se envía (IDs de chat separados por coma; si está
-// vacío, se envía a todos los TELEGRAM_ALLOWED_USER_IDS) y la clave que debe
-// traer el cron para dispararlo.
-const SUMMARY_CHAT_IDS = (process.env.TELEGRAM_SUMMARY_CHAT_IDS || "")
-  .split(",")
-  .map((id) => id.trim())
-  .filter(Boolean);
-const CRON_SECRET = process.env.CRON_SECRET || "";
 
 if (!TELEGRAM_BOT_TOKEN) {
   console.error("Missing TELEGRAM_BOT_TOKEN in environment. Exiting.");
@@ -57,93 +49,199 @@ function extFromMime(mime) {
   return MIME_TO_EXT[mime.split(";")[0].trim().toLowerCase()] || "ogg";
 }
 
-function formatDate(ymd) {
-  if (!ymd) return "";
-  const [y, m, d] = ymd.split("-");
-  return `${d}/${m}`;
+// ---------- Small helpers ----------
+
+function truncate(text, max) {
+  const s = String(text || "");
+  return s.length > max ? s.slice(0, max - 1).trimEnd() + "…" : s;
 }
 
-function formatTaskList(tasks) {
-  return tasks
-    .map((t, i) => {
-      const extras = [];
-      if (t.priority) extras.push(t.priority);
-      if (t.planned_date) extras.push(`hacer el ${formatDate(t.planned_date)}`);
-      if (t.due_date) extras.push(`vence ${formatDate(t.due_date)}`);
-      if (t.delegated_to) extras.push(`delegar a ${t.delegated_to}`);
-      const info = extras.length ? ` (${extras.join(", ")})` : "";
-      const review = t.needs_review ? `\n   ⚠️ A confirmar: ${t.review_note || "revisar"}` : "";
-      return `${i + 1}. ${t.title}${info}${review}`;
-    })
-    .join("\n");
+function formatDayMonth(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || "");
+  return m ? `${m[3]}/${m[2]}` : iso;
 }
 
-function formatSummaryLine(t, today) {
-  const bits = [];
-  if (t.priority) bits.push(t.priority);
-  if (t.due && t.due < today) bits.push(`VENCIDA ${formatDate(t.due)}`);
-  else if (t.due) bits.push(`vence ${formatDate(t.due)}`);
-  if (t.planned && t.planned < today) bits.push(`atrasada desde ${formatDate(t.planned)}`);
-  if (t.delegatedTo) bits.push(t.delegatedTo);
-  if (t.needsReview) bits.push("⚠️ a confirmar");
-  return `• ${t.title}${bits.length ? ` (${bits.join(", ")})` : ""}`;
+function confirmationText(tasks) {
+  const header = tasks.length === 1 ? "Anotada 1 tarea:" : `Anotadas ${tasks.length} tareas:`;
+  const lines = tasks.map((t) => {
+    const tags = [];
+    if (t.ambito === "Personal") tags.push("Personal");
+    if (t.due_date) tags.push(`para el ${formatDayMonth(t.due_date)}`);
+    return `• ${t.title}${tags.length ? ` (${tags.join(", ")})` : ""}`;
+  });
+  return truncate(`${header}\n${lines.join("\n")}`, 3500);
 }
 
-async function buildDailySummaryText() {
-  const { today, waiting, inboxCount } = await getDailySummary();
-  const todayYmd = todayLocal();
-  const parts = [`📅 Agenda de hoy ${formatDate(todayYmd)}`];
-
-  parts.push(
-    today.length
-      ? today.map((t) => formatSummaryLine(t, todayYmd)).join("\n")
-      : "No hay tareas planificadas para hoy."
-  );
-
-  if (waiting.length) {
-    parts.push(`⏳ Esperando respuesta (${waiting.length})\n` +
-      waiting.map((t) => formatSummaryLine(t, todayYmd)).join("\n"));
-  }
-
-  if (inboxCount) {
-    parts.push(`📥 ${inboxCount} tarea${inboxCount === 1 ? "" : "s"} sin fecha en la Bandeja de entrada.`);
-  }
-
-  // Telegram corta los mensajes en 4096 caracteres.
-  return parts.join("\n\n").slice(0, 4000);
+// One button per pending task. callback_data carries the task's ID in the sheet.
+function buildKeyboard(items) {
+  return {
+    inline_keyboard: items.map((item) => [
+      { text: `✅ ${item.n} · ${truncate(item.tarea, 32)}`, callback_data: `done:${item.id}` },
+    ]),
+  };
 }
 
-async function processBrainDump({ transcript, sourceLabel }) {
-  const tasks = await extractTasks(transcript);
-
-  if (tasks.length === 0) {
-    return (
-      "Lo leí pero no encontré tareas concretas. " +
-      "Te dejo la transcripción por si se me escapó algo:\n\n" +
-      transcript.slice(0, 1500)
-    );
-  }
-
-  for (const task of tasks) {
-    await createTask(task, sourceLabel);
-  }
-
-  return `✅ Cargué ${tasks.length} tarea${tasks.length === 1 ? "" : "s"} en Notion:\n\n${formatTaskList(tasks)}`;
+function isAuthorized(userId) {
+  return ALLOWED_USER_IDS.has(String(userId));
 }
 
-// No { polling: true } here — Render's free tier is a request-driven web
-// service, not an always-on process, so instead of continuously polling
-// Telegram for new messages, Telegram pushes messages to us via a webhook
-// (see the /webhook route below). This also wakes a sleeping free instance.
-const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
-
-function isAuthorized(msg) {
-  return ALLOWED_USER_IDS.has(String(msg.from.id));
+function isAdminId(userId) {
+  return ADMIN_ID !== "" && String(userId) === ADMIN_ID;
 }
 
 function senderName(msg) {
   return msg.from.first_name || msg.from.username || `user ${msg.from.id}`;
 }
+
+const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
+
+async function alertAdmin(text, forwardFrom) {
+  if (!ADMIN_ID) return;
+  try {
+    await bot.sendMessage(ADMIN_ID, truncate(text, 3800));
+    if (forwardFrom) {
+      await bot.forwardMessage(ADMIN_ID, forwardFrom.chat.id, forwardFrom.message_id);
+    }
+  } catch (err) {
+    console.error("Could not alert admin:", err.message);
+  }
+}
+
+// ---------- Brain dump: audio or text -> tasks in the sheet ----------
+
+async function processBrainDump(msg, transcript) {
+  const chatId = msg.chat.id;
+  const fromAdmin = isAdminId(msg.from.id);
+
+  const tasks = await extractTasks(transcript);
+
+  if (tasks.length === 0) {
+    if (fromAdmin) {
+      await bot.sendMessage(
+        chatId,
+        "No encontré tareas puntuales en eso. Esto es lo que entendí:\n\n" + truncate(transcript, 1500)
+      );
+    } else {
+      await bot.sendMessage(
+        chatId,
+        `Lo escuché, pero no encontré tareas puntuales. Se lo paso a ${ASSISTANT_NAME} por las dudas.`
+      );
+      await alertAdmin(
+        `Audio de ${senderName(msg)} sin tareas claras. Transcripción:\n\n${truncate(transcript, 3000)}`
+      );
+    }
+    return;
+  }
+
+  await sheets.appendTasks(tasks, transcript);
+
+  try {
+    await bot.sendMessage(chatId, confirmationText(tasks));
+  } catch (err) {
+    // The tasks are already saved; don't tell the user something failed.
+    console.error("Tasks saved but confirmation failed:", err.message);
+  }
+}
+
+// ---------- "Hecho": buttons, "listo", and /pendientes ----------
+
+async function sendPendingList(chatId, intro) {
+  const list = await sheets.listPending();
+  if (!list.items || list.items.length === 0) {
+    await bot.sendMessage(chatId, "No hay nada pendiente por ahora. ¡Todo al día!");
+    return;
+  }
+  const text = intro ? `${intro}\n\n${list.texto}` : list.texto;
+  await bot.sendMessage(chatId, text, { reply_markup: buildKeyboard(list.items) });
+}
+
+const LISTO_RE =
+  /^\s*(?:listo|lista|hecho|hecha|ya\s+est[aá]|terminad[oa])\s*(?:(?:la|el|n[°º.]?|#)?\s*(\d{1,2}))?\s*[.!]*\s*$/i;
+
+async function handleListo(msg, n) {
+  const chatId = msg.chat.id;
+  const r = await sheets.markByNumber(n);
+
+  switch (r.estado) {
+    case "marcada":
+      await bot.sendMessage(chatId, `Listo ✓ ${r.tarea}`);
+      break;
+    case "ya_estaba":
+      await bot.sendMessage(chatId, "Esa ya estaba marcada como lista.");
+      break;
+    case "todo_listo":
+      await bot.sendMessage(chatId, "Ya está todo marcado. ¡Muy bien!");
+      break;
+    case "fuera_de_rango":
+      await bot.sendMessage(chatId, `No encuentro el número ${n}. Escribí /pendientes para ver la lista.`);
+      break;
+    case "no_existe":
+      await bot.sendMessage(chatId, "No encuentro esa tarea en la planilla.");
+      break;
+    case "ambigua":
+      await bot.sendMessage(chatId, "¿Cuál es la que ya está lista? Tocá su botón.", {
+        reply_markup: buildKeyboard(r.items),
+      });
+      break;
+    case "sin_lista":
+    default:
+      await bot.sendMessage(chatId, "No tengo una lista abierta. Escribí /pendientes para ver lo que queda.");
+  }
+}
+
+async function onCallbackQuery(q) {
+  try {
+    if (!isAuthorized(q.from.id)) {
+      await bot.answerCallbackQuery(q.id);
+      return;
+    }
+
+    const data = q.data || "";
+    if (!data.startsWith("done:")) {
+      // "noop" (an already-ticked button) or anything unknown
+      await bot.answerCallbackQuery(q.id);
+      return;
+    }
+
+    const r = await sheets.markDone(data.slice("done:".length));
+
+    // Turn the tapped button into "✔ ..." and keep the rest as is.
+    let anyLeft = true;
+    if (q.message && q.message.reply_markup) {
+      const keyboard = q.message.reply_markup.inline_keyboard.map((row) =>
+        row.map((btn) =>
+          btn.callback_data === data
+            ? { text: `✔ ${btn.text.replace(/^✅\s*/, "")}`, callback_data: "noop" }
+            : btn
+        )
+      );
+      anyLeft = keyboard.some((row) => row.some((btn) => btn.callback_data !== "noop"));
+      try {
+        await bot.editMessageReplyMarkup(
+          { inline_keyboard: keyboard },
+          { chat_id: q.message.chat.id, message_id: q.message.message_id }
+        );
+      } catch (err) {
+        console.warn("Could not edit keyboard:", err.message);
+      }
+    }
+
+    const toast = r.estado === "ya_estaba" ? "Ya estaba lista ✓" : anyLeft ? "Listo ✓" : "¡Eso era todo por ahora! ✓";
+    await bot.answerCallbackQuery(q.id, { text: toast });
+  } catch (err) {
+    console.error("Error handling button:", err);
+    try {
+      await bot.answerCallbackQuery(q.id, { text: "No pude marcarla. Probá de nuevo." });
+    } catch (_) {
+      /* ignore */
+    }
+    await alertAdmin(`Falló un botón "Hecho" (${q.from.first_name || q.from.id}): ${err.message}`);
+  }
+}
+
+bot.on("callback_query", onCallbackQuery);
+
+// ---------- Incoming messages ----------
 
 bot.on("message", async (msg) => {
   try {
@@ -153,29 +251,28 @@ bot.on("message", async (msg) => {
         msg.chat.id,
         `Your Telegram user ID is: ${msg.from.id}\n\n` +
           "Add this (and anyone else who should be able to use the bot, comma-separated) as " +
-          "TELEGRAM_ALLOWED_USER_IDS in the bot's environment variables and restart it — " +
-          "then I'll start turning voice memos into Notion tasks."
+          "TELEGRAM_ALLOWED_USER_IDS in the bot's environment variables and restart it."
       );
       return;
     }
 
-    // --- Ignore anyone who isn't the configured user ---
-    if (!isAuthorized(msg)) {
+    // --- Ignore anyone who isn't allowed ---
+    if (!isAuthorized(msg.from.id)) {
       console.warn(`Ignored message from unauthorized user: ${msg.from.id} (${msg.from.username || "no username"})`);
       return;
     }
 
-    // --- /start and friends ---
+    // --- Commands ---
     if (msg.text && msg.text.startsWith("/")) {
-      if (msg.text.startsWith("/start") || msg.text.startsWith("/help")) {
+      const cmd = msg.text.split(/[\s@]/)[0].toLowerCase();
+      if (cmd === "/start" || cmd === "/help") {
         await bot.sendMessage(
           msg.chat.id,
-          "Mandame un audio (o escribí lo que tengas en la cabeza) y lo convierto en tareas de Notion.\n\n" +
-            "/hoy: ver la agenda del día, lo vencido y lo que espera respuesta."
+          "Mandame un audio con lo que tengas en la cabeza y yo lo anoto. " +
+            "Con /pendientes ves lo que queda, y con \"listo\" marcás lo que ya hiciste."
         );
-      } else if (msg.text.startsWith("/hoy")) {
-        await bot.sendChatAction(msg.chat.id, "typing");
-        await bot.sendMessage(msg.chat.id, await buildDailySummaryText());
+      } else if (cmd === "/pendientes") {
+        await sendPendingList(msg.chat.id, "Esto es lo que queda pendiente:");
       }
       return;
     }
@@ -198,88 +295,90 @@ bot.on("message", async (msg) => {
         fs.unlink(tmpPath, () => {});
       }
 
-      const summary = await processBrainDump({
-        transcript,
-        sourceLabel: `Telegram voice memo from ${senderName(msg)} — ${new Date().toISOString()}`,
-      });
-      await bot.sendMessage(msg.chat.id, summary);
+      await processBrainDump(msg, transcript);
       return;
     }
 
-    // --- Plain text brain dump ---
+    // --- Text: "listo", "listo 2", or a plain-text brain dump ---
     if (msg.text && msg.text.trim().length > 0) {
+      const listo = LISTO_RE.exec(msg.text);
+      if (listo) {
+        await handleListo(msg, listo[1] ? Number(listo[1]) : null);
+        return;
+      }
       await bot.sendChatAction(msg.chat.id, "typing");
-      const summary = await processBrainDump({
-        transcript: msg.text.trim(),
-        sourceLabel: `Telegram text message from ${senderName(msg)} — ${new Date().toISOString()}`,
-      });
-      await bot.sendMessage(msg.chat.id, summary);
+      await processBrainDump(msg, msg.text.trim());
       return;
     }
 
-    await bot.sendMessage(
-      msg.chat.id,
-      "Mandame un audio (o escribí lo que tengas en la cabeza) y lo convierto en tareas de Notion."
-    );
+    await bot.sendMessage(msg.chat.id, "Mandame un audio (o escribime) y lo anoto.");
   } catch (err) {
     console.error("Error handling Telegram message:", err);
     try {
-      await bot.sendMessage(msg.chat.id, "Algo falló al procesar el mensaje. Probá de nuevo en un rato.");
+      if (isAdminId(msg.from.id)) {
+        await bot.sendMessage(msg.chat.id, `Algo falló: ${truncate(err.message, 300)}`);
+      } else {
+        await bot.sendMessage(
+          msg.chat.id,
+          `No pude procesar ese mensaje, pero ya le avisé a ${ASSISTANT_NAME}. No hace falta que lo repitas.`
+        );
+        await alertAdmin(`Falló un mensaje de ${senderName(msg)}: ${truncate(err.message, 500)}`, msg);
+      }
     } catch (_) {
       /* ignore secondary failure */
     }
   }
 });
 
+// ---------- Web server (Telegram webhook) ----------
+
 const app = express();
 app.use(express.json());
 app.get("/health", (req, res) => res.status(200).send("ok"));
 
-// Resumen diario. Lo dispara un cron externo (cron-job.org o un Cron Job de
-// Render) con GET /daily-summary?key=<CRON_SECRET>. Responde enseguida y
-// envía el mensaje en segundo plano, así el cron no espera a Notion/Telegram.
-app.get("/daily-summary", (req, res) => {
-  if (!CRON_SECRET || req.query.key !== CRON_SECRET) {
-    return res.sendStatus(403);
+// Telegram re-sends an update if our server is slow to answer (e.g. while the
+// free instance is waking up). Remember recent update IDs so a retry can't
+// create the same tasks twice.
+const seenUpdates = new Set();
+function alreadySeen(updateId) {
+  if (updateId === undefined || updateId === null) return false;
+  if (seenUpdates.has(updateId)) return true;
+  seenUpdates.add(updateId);
+  if (seenUpdates.size > 500) {
+    seenUpdates.delete(seenUpdates.values().next().value);
   }
-  res.status(202).send("ok");
+  return false;
+}
 
-  const recipients = SUMMARY_CHAT_IDS.length ? SUMMARY_CHAT_IDS : [...ALLOWED_USER_IDS];
-  buildDailySummaryText()
-    .then((text) => Promise.all(recipients.map((id) => bot.sendMessage(id, text))))
-    .then(() => console.log(`Daily summary sent to ${recipients.length} chat(s)`))
-    .catch((err) => console.error("Failed to send daily summary:", err));
-});
-
-// The bot token doubles as a secret path segment, so only Telegram (which
-// knows the token) can hit this route with real updates.
+// The bot token doubles as a secret path segment, so only Telegram can hit this route.
 const WEBHOOK_PATH = `/webhook/${TELEGRAM_BOT_TOKEN}`;
 app.post(WEBHOOK_PATH, (req, res) => {
   try {
-    bot.processUpdate(req.body);
+    if (!alreadySeen(req.body && req.body.update_id)) {
+      bot.processUpdate(req.body);
+    }
   } catch (err) {
     console.error("Error processing Telegram update:", err);
   }
   res.sendStatus(200);
 });
 
-app.listen(PORT, async () => {
+const server = app.listen(PORT, async () => {
   console.log(`Server listening on port ${PORT}`);
 
-  // Render sets this automatically for web services. If it's missing (e.g.
-  // running locally), we skip webhook registration.
+  // Render sets this automatically. If it's missing (e.g. running locally), skip registration.
   const publicUrl = process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_URL;
   if (!publicUrl) {
-    console.warn(
-      "No RENDER_EXTERNAL_URL or PUBLIC_URL set — skipping Telegram webhook registration."
-    );
+    console.warn("No RENDER_EXTERNAL_URL or PUBLIC_URL set — skipping Telegram webhook registration.");
     return;
   }
 
   try {
     await bot.setWebHook(`${publicUrl}${WEBHOOK_PATH}`);
-    console.log(`Telegram webhook registered at ${publicUrl}${WEBHOOK_PATH}`);
+    console.log(`Telegram webhook registered at ${publicUrl}/webhook/<token>`);
   } catch (err) {
     console.error("Failed to register Telegram webhook:", err);
   }
 });
+
+module.exports = { app, server, LISTO_RE };
