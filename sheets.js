@@ -6,7 +6,7 @@ const axios = require("axios");
 // Apps Script answers a POST with a redirect that serves the JSON body;
 // axios follows it automatically.
 
-async function call(action, payload = {}, { retries = 0 } = {}) {
+async function call(action, payload = {}, { retries = 0, timeout = 45000 } = {}) {
   const url = process.env.APPS_SCRIPT_URL;
   const secret = process.env.APPS_SCRIPT_SECRET;
   if (!url) throw new Error("Missing APPS_SCRIPT_URL in environment.");
@@ -18,7 +18,7 @@ async function call(action, payload = {}, { retries = 0 } = {}) {
       const res = await axios.post(
         url,
         { secret, action, ...payload },
-        { headers: { "Content-Type": "application/json" }, timeout: 45000 }
+        { headers: { "Content-Type": "application/json" }, timeout }
       );
       if (!res.data || res.data.ok !== true) {
         const detail = typeof res.data === "string" ? res.data.slice(0, 200) : JSON.stringify(res.data);
@@ -68,4 +68,9 @@ function listPending() {
   return call("list", {}, { retries: 1 });
 }
 
-module.exports = { appendTasks, markDone, markByNumber, listPending };
+/** Rows of the "Glosario" tab: [{termino, tipo, variantes, ambito, notas}]. Short timeout: never hold up an audio for this. */
+function getGlossary() {
+  return call("glossary", {}, { retries: 0, timeout: 12000 });
+}
+
+module.exports = { appendTasks, markDone, markByNumber, listPending, getGlossary };

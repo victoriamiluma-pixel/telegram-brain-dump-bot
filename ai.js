@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const OpenAI = require("openai");
 const { toFile } = require("openai");
+const { glossaryBlock } = require("./glossary");
 
 // Groq's API is compatible with OpenAI's client libraries, so we just point
 // the OpenAI SDK at Groq's endpoint. Free tier, no credit card.
@@ -27,7 +28,7 @@ function isTransientNetworkError(err) {
  * @param {string} filePath
  * @returns {Promise<string>} transcript text
  */
-async function transcribeAudio(filePath, attempt = 1) {
+async function transcribeAudio(filePath, { prompt } = {}, attempt = 1) {
   const MAX_ATTEMPTS = 3;
   try {
     const buffer = fs.readFileSync(filePath);
@@ -35,12 +36,14 @@ async function transcribeAudio(filePath, attempt = 1) {
     const transcription = await groq.audio.transcriptions.create({
       file,
       model: "whisper-large-v3-turbo",
+      language: "es",
+      ...(prompt ? { prompt } : {}),
     });
     return transcription.text;
   } catch (err) {
     if (isTransientNetworkError(err) && attempt < MAX_ATTEMPTS) {
       await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
-      return transcribeAudio(filePath, attempt + 1);
+      return transcribeAudio(filePath, { prompt }, attempt + 1);
     }
     throw err;
   }
@@ -72,8 +75,9 @@ const AMBITOS = ["Miluma", "Personal"];
  * @param {string} transcript
  * @returns {Promise<Array<{title: string, ambito: "Miluma"|"Personal", due_date: string|null}>>}
  */
-async function extractTasks(transcript) {
+async function extractTasks(transcript, glossary = []) {
   const today = todayInArgentina();
+  const names = glossaryBlock(glossary);
 
   const completion = await groq.chat.completions.create({
     model: "openai/gpt-oss-120b",
@@ -92,9 +96,17 @@ async function extractTasks(transcript) {
           "- Write each title as a short, clear phrase (max about 12 words) that makes sense on its own, " +
           "keeping names, places and numbers (e.g. 'Llamar a Pérez por la factura de octubre').\n" +
           "- Write titles in the SAME language as the transcript (usually Spanish). Do not translate.\n" +
-          "- scope: 'Miluma' for anything about the company's business (clients, nurseries/viveros, suppliers, " +
-          "stock, production, staff, sales, company finances, meetings, analysis); 'Personal' for his private life " +
-          "(family, health, home, personal errands, personal finances, leisure). If unsure, use 'Miluma'.\n" +
+          "- scope: 'Miluma' for anything about the company's business: clients and retail stores (Easy, etc.), suppliers, deliveries and " +
+          "delivery slots ('turnos' for trucks, pallets, distribution centers, transport), stock, production, staff, sales, invoices and payments of the company, " +
+          "bank and accounting matters of the company, meetings, analysis. 'Personal' for his private life: his own health (doctor and specialist appointments, " +
+          "'sacar turno' with a doctor, dentist, studies, medication), family, home, personal errands, personal finances, vacations, leisure. " +
+          "The word 'turno' is ambiguous: a turno with a doctor/dentist/specialist is Personal; a turno for a delivery, truck or warehouse is Miluma. " +
+          "Medical exams for the company's employees (ART, periodic exams) are Miluma. If unsure, use 'Miluma'.\n" +
+          (names
+            ? "- KNOWN NAMES. The transcript comes from speech recognition and often misspells names. Whenever a word sounds like one of these names " +
+              "(or one of its listed variants), write the name EXACTLY as listed in the task title (e.g. 'Issy' -> 'Easy', 'los crinólogos' -> 'endocrinólogo'). " +
+              "If a name has a fixed scope, use it. Names:\n" + names + "\n"
+            : "") +
           "- due_date: ONLY when he explicitly gives a day or deadline ('hoy', 'mañana', 'el viernes', 'antes del 15', 'el 3 de diciembre'). " +
           "Resolve it to YYYY-MM-DD. Do NOT infer a date from urgency words like 'urgente' or vague phrases like 'esta semana' or 'cuando puedas' (use null). " +
           `Today is ${today.weekday} ${today.iso} (Argentina time); a weekday name means its next occurrence after today.\n` +

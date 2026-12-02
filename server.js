@@ -14,6 +14,7 @@ const TelegramBot = require("node-telegram-bot-api");
 
 const { transcribeAudio, extractTasks } = require("./ai");
 const sheets = require("./sheets");
+const { getGlossary, whisperPrompt } = require("./glossary");
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 // Comma-separated Telegram user IDs allowed to use the bot (the president + his assistant).
@@ -26,6 +27,9 @@ const ALLOWED_USER_IDS = new Set(
 // The assistant: gets an alert whenever something fails or an audio has no clear tasks.
 const ADMIN_ID = (process.env.TELEGRAM_ADMIN_USER_ID || "").trim();
 const ASSISTANT_NAME = process.env.ASSISTANT_NAME || "Victoria";
+const SHEET_URL =
+  process.env.SHEET_URL ||
+  "https://docs.google.com/spreadsheets/d/1Vu7JvLroleW5yTzhLghMhsYVCy030tghjwv2tkUGwpw/edit";
 const PORT = process.env.PORT || 3000;
 
 if (!TELEGRAM_BOT_TOKEN) {
@@ -113,7 +117,8 @@ async function processBrainDump(msg, transcript) {
   const chatId = msg.chat.id;
   const fromAdmin = isAdminId(msg.from.id);
 
-  const tasks = await extractTasks(transcript);
+  const glossary = await getGlossary();
+  const tasks = await extractTasks(transcript, glossary);
 
   if (tasks.length === 0) {
     if (fromAdmin) {
@@ -140,6 +145,19 @@ async function processBrainDump(msg, transcript) {
   } catch (err) {
     // The tasks are already saved; don't tell the user something failed.
     console.error("Tasks saved but confirmation failed:", err.message);
+  }
+
+  // Heads-up for the assistant: new tasks arrived, go check the sheet.
+  if (!fromAdmin) {
+    const kind = msg.voice || msg.audio ? "un audio" : "un mensaje";
+    const lines = tasks.map((t) => `• ${t.title}${t.ambito === "Personal" ? " (Personal)" : ""}`);
+    await alertAdmin(
+      truncate(
+        `${senderName(msg)} mandó ${kind}: ${tasks.length === 1 ? "1 tarea nueva" : `${tasks.length} tareas nuevas`} en la planilla.\n` +
+          `${lines.join("\n")}\n\nRevisala para completar la prioridad:\n${SHEET_URL}`,
+        3800
+      )
+    );
   }
 }
 
@@ -271,6 +289,12 @@ bot.on("message", async (msg) => {
           "Mandame un audio con lo que tengas en la cabeza y yo lo anoto. " +
             "Con /pendientes ves lo que queda, y con \"listo\" marcás lo que ya hiciste."
         );
+      } else if (cmd === "/probaraviso") {
+        // Only for the assistant: checks that alerts reach her.
+        if (isAdminId(msg.from.id)) {
+          await alertAdmin("Aviso de prueba: si ves este mensaje, los avisos del bot te llegan bien.");
+          await bot.sendMessage(msg.chat.id, "Listo, te mandé un aviso de prueba.");
+        }
       } else if (cmd === "/pendientes") {
         await sendPendingList(msg.chat.id, "Esto es lo que queda pendiente:");
       }
@@ -282,6 +306,7 @@ bot.on("message", async (msg) => {
     if (audio) {
       await bot.sendChatAction(msg.chat.id, "typing");
 
+      const glossaryPromise = getGlossary(); // loads in parallel with the download
       const fileLink = await bot.getFileLink(audio.file_id);
       const response = await axios.get(fileLink, { responseType: "arraybuffer" });
       const ext = extFromMime(audio.mime_type);
@@ -290,7 +315,7 @@ bot.on("message", async (msg) => {
 
       let transcript;
       try {
-        transcript = await transcribeAudio(tmpPath);
+        transcript = await transcribeAudio(tmpPath, { prompt: whisperPrompt(await glossaryPromise) });
       } finally {
         fs.unlink(tmpPath, () => {});
       }

@@ -22,6 +22,7 @@ var CONFIG = {
   NOMBRE_ASISTENTE: "Victoria",
   RENDER_URL: "https://telegram-brain-dump-bot.onrender.com",
   HOJA: "Tareas",
+  HOJA_GLOSARIO: "Glosario", // pestaña con nombres propios (clientes, ejecutivos, proveedores...)
   MAX_ITEMS: 6, // máximo de tareas en el resumen
   HORA_AVISO: 9, // el aviso sale entre las 9:00 y las 9:30 (Google no es exacto al minuto)
   MINUTO_AVISO: 15
@@ -64,6 +65,8 @@ function doPost(e) {
           return json_(accionMarcarNumero_(data));
         case "list":
           return json_(accionListar_());
+        case "glossary":
+          return json_(accionGlosario_());
         default:
           return json_({ ok: false, error: "Acción desconocida: " + data.action });
       }
@@ -188,6 +191,30 @@ function marcar_(sh, c, fila) {
   var celda = sh.getRange(fila, c.HECHO + 1);
   celda.insertCheckboxes();
   celda.setValue(true);
+}
+
+// ---------- Glosario (nombres propios para el bot) ----------
+
+// Devuelve las filas de la pestaña "Glosario" (columnas A a E). Si la pestaña no existe, devuelve una lista vacía.
+function accionGlosario_() {
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.HOJA_GLOSARIO);
+  if (!sh) return { ok: true, items: [] };
+  var ultima = sh.getLastRow();
+  if (ultima < 2) return { ok: true, items: [] };
+  var filas = sh.getRange(2, 1, ultima - 1, 5).getValues();
+  var items = [];
+  filas.forEach(function (f) {
+    var termino = String(f[0] || "").trim();
+    if (!termino) return;
+    items.push({
+      termino: termino,
+      tipo: String(f[1] || "").trim(),
+      variantes: String(f[2] || "").trim(),
+      ambito: String(f[3] || "").trim(),
+      notas: String(f[4] || "").trim()
+    });
+  });
+  return { ok: true, items: items.slice(0, 400) };
 }
 
 // ---------- Listar pendientes (para /pendientes) ----------
