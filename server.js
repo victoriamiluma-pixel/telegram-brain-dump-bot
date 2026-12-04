@@ -14,7 +14,7 @@ const TelegramBot = require("node-telegram-bot-api");
 
 const { transcribeAudio, extractTasks } = require("./ai");
 const sheets = require("./sheets");
-const { getGlossary, whisperPrompt } = require("./glossary");
+const { getGlossary, getTeam, whisperPrompt } = require("./glossary");
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 // Comma-separated Telegram user IDs allowed to use the bot (the president + his assistant).
@@ -65,12 +65,17 @@ function formatDayMonth(iso) {
   return m ? `${m[3]}/${m[2]}` : iso;
 }
 
-function confirmationText(tasks) {
+function confirmationText(tasks, { detail = false } = {}) {
   const header = tasks.length === 1 ? "Anotada 1 tarea:" : `Anotadas ${tasks.length} tareas:`;
   const lines = tasks.map((t) => {
     const tags = [];
+    if (t.tipo === "Checklist") tags.push(t.due_date ? `para llevar el ${formatDayMonth(t.due_date)}` : "para llevar");
+    else if (t.due_date) tags.push(`para el ${formatDayMonth(t.due_date)}`);
     if (t.ambito === "Personal") tags.push("Personal");
-    if (t.due_date) tags.push(`para el ${formatDayMonth(t.due_date)}`);
+    if (detail) {
+      if (t.area && t.area !== "Personal") tags.push(t.area);
+      if (t.ver_con) tags.push(`con ${t.ver_con}`);
+    }
     return `• ${t.title}${tags.length ? ` (${tags.join(", ")})` : ""}`;
   });
   return truncate(`${header}\n${lines.join("\n")}`, 3500);
@@ -117,8 +122,8 @@ async function processBrainDump(msg, transcript) {
   const chatId = msg.chat.id;
   const fromAdmin = isAdminId(msg.from.id);
 
-  const glossary = await getGlossary();
-  const tasks = await extractTasks(transcript, glossary);
+  const [glossary, team] = await Promise.all([getGlossary(), getTeam()]);
+  const tasks = await extractTasks(transcript, glossary, team);
 
   if (tasks.length === 0) {
     if (fromAdmin) {
@@ -131,6 +136,8 @@ async function processBrainDump(msg, transcript) {
         chatId,
         `Lo escuché, pero no encontré tareas puntuales. Se lo paso a ${ASSISTANT_NAME} por las dudas.`
       );
+      // The audio did arrive: keep the 8:15 check quiet.
+      sheets.audioReceived([], { silent: true }).catch((err) => console.warn("audioReceived (silent) failed:", err.message));
       await alertAdmin(
         `Audio de ${senderName(msg)} sin tareas claras. Transcripción:\n\n${truncate(transcript, 3000)}`
       );
@@ -138,26 +145,32 @@ async function processBrainDump(msg, transcript) {
     return;
   }
 
-  await sheets.appendTasks(tasks, transcript);
+  const saved = await sheets.appendTasks(tasks, transcript);
 
   try {
-    await bot.sendMessage(chatId, confirmationText(tasks));
+    await bot.sendMessage(chatId, confirmationText(tasks, { detail: fromAdmin }));
   } catch (err) {
     // The tasks are already saved; don't tell the user something failed.
     console.error("Tasks saved but confirmation failed:", err.message);
   }
 
-  // Heads-up for the assistant: new tasks arrived, go check the sheet.
+  // Heads-up for the assistant: new tasks arrived. The script also marks "Mati's audio arrived" (so the 8:15 check stays quiet)
+  // and sends her the new + overdue tasks with the "Listo, enviar" button. If that fails, fall back to a plain alert.
   if (!fromAdmin) {
-    const kind = msg.voice || msg.audio ? "un audio" : "un mensaje";
-    const lines = tasks.map((t) => `• ${t.title}${t.ambito === "Personal" ? " (Personal)" : ""}`);
-    await alertAdmin(
-      truncate(
-        `${senderName(msg)} mandó ${kind}: ${tasks.length === 1 ? "1 tarea nueva" : `${tasks.length} tareas nuevas`} en la planilla.\n` +
-          `${lines.join("\n")}\n\nRevisala para completar la prioridad:\n${SHEET_URL}`,
-        3800
-      )
-    );
+    try {
+      await sheets.audioReceived((saved && saved.ids) || []);
+    } catch (err) {
+      console.error("audioReceived failed, falling back to plain alert:", err.message);
+      const kind = msg.voice || msg.audio ? "un audio" : "un mensaje";
+      const lines = tasks.map((t) => `• ${t.title}${t.ambito === "Personal" ? " (Personal)" : ""}`);
+      await alertAdmin(
+        truncate(
+          `${senderName(msg)} mandó ${kind}: ${tasks.length === 1 ? "1 tarea nueva" : `${tasks.length} tareas nuevas`} en la planilla.\n` +
+            `${lines.join("\n")}\n\nRevisala para completar la prioridad:\n${SHEET_URL}`,
+          3800
+        )
+      );
+    }
   }
 }
 
@@ -207,6 +220,93 @@ async function handleListo(msg, n) {
   }
 }
 
+// Replace the buttons of a message: keep link buttons, drop the action ones, show the tapped one as done.
+async function markTapped(q, label) {
+  if (!q.message || !q.message.reply_markup) return;
+  const keep = [];
+  for (const row of q.message.reply_markup.inline_keyboard) {
+    const urls = row.filter((btn) => btn.url);
+    if (urls.length) keep.push(urls);
+  }
+  const keyboard = [[{ text: `✔ ${label}`, callback_data: "noop" }], ...keep];
+  try {
+    await bot.editMessageReplyMarkup(
+      { inline_keyboard: keyboard },
+      { chat_id: q.message.chat.id, message_id: q.message.message_id }
+    );
+  } catch (err) {
+    console.warn("Could not edit keyboard:", err.message);
+  }
+}
+
+function tappedLabel(q, data) {
+  const rows = (q.message && q.message.reply_markup && q.message.reply_markup.inline_keyboard) || [];
+  for (const row of rows) {
+    for (const btn of row) if (btn.callback_data === data) return btn.text.replace(/^✅\s*/, "");
+  }
+  return "Listo";
+}
+
+// Only one "Listo, enviar" at a time: a double tap must not send everything twice.
+let planInFlight = false;
+
+async function handlePlanSend(q, data) {
+  if (planInFlight) {
+    await bot.answerCallbackQuery(q.id, { text: "Ya lo estoy enviando…" });
+    return;
+  }
+  planInFlight = true;
+  try {
+    await bot.answerCallbackQuery(q.id, { text: "Enviando…" });
+    const r = await sheets.sendPlan();
+    await markTapped(q, "Enviado");
+    const chatId = q.message ? q.message.chat.id : q.from.id;
+    if (r.estado === "nada_nuevo") {
+      await bot.sendMessage(chatId, "No hay nada nuevo para mandarle a Mati. Los avisos al equipo que faltaban te llegaron arriba.");
+    } else {
+      const avisos = (r.avisos || []).map((a) => `${a.nombre} (${a.n})`);
+      const partes = ["Listo ✓ Le mandé el plan a Mati."];
+      if (avisos.length) partes.push(`Avisos para el equipo: ${avisos.join(", ")}.`);
+      else partes.push("No había avisos pendientes para el equipo.");
+      if (r.loTuyo) partes.push(`Y arriba tenés "Lo tuyo".`);
+      await bot.sendMessage(chatId, partes.join(" "));
+    }
+  } catch (err) {
+    console.error("Error sending the plan:", err);
+    try {
+      await bot.sendMessage(
+        q.message ? q.message.chat.id : q.from.id,
+        `No pude enviar el plan: ${truncate(err.message, 300)}\nProbá de nuevo con el botón.`
+      );
+    } catch (_) {
+      /* ignore */
+    }
+  } finally {
+    planInFlight = false;
+  }
+}
+
+async function handleNotified(q, data) {
+  await bot.answerCallbackQuery(q.id, { text: "Anotando…" });
+  try {
+    const r = await sheets.markNotified(data.slice("av:".length));
+    await markTapped(q, "Avisado");
+    if (r.estado === "sin_datos") {
+      await bot.sendMessage(q.message.chat.id, "No encontré los datos de ese aviso. Tildá Avisado a mano en la planilla.");
+    }
+  } catch (err) {
+    console.error("Error marking notified:", err);
+    try {
+      await bot.sendMessage(
+        q.message ? q.message.chat.id : q.from.id,
+        `No pude tildar Avisado: ${truncate(err.message, 200)}. Probá de nuevo o tildalo en la planilla.`
+      );
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
 async function onCallbackQuery(q) {
   try {
     if (!isAuthorized(q.from.id)) {
@@ -215,6 +315,22 @@ async function onCallbackQuery(q) {
     }
 
     const data = q.data || "";
+
+    // Buttons of the daily routine: only the assistant uses them.
+    if (data === "plan:send" || data === "plan:wait" || data.startsWith("av:")) {
+      if (!isAdminId(q.from.id)) {
+        await bot.answerCallbackQuery(q.id);
+        return;
+      }
+      if (data === "plan:send") return await handlePlanSend(q, data);
+      if (data === "plan:wait") {
+        await bot.answerCallbackQuery(q.id, { text: "Dale, avisame cuando esté" });
+        await markTapped(q, "Todavía no");
+        return;
+      }
+      return await handleNotified(q, data);
+    }
+
     if (!data.startsWith("done:")) {
       // "noop" (an already-ticked button) or anything unknown
       await bot.answerCallbackQuery(q.id);
@@ -233,7 +349,7 @@ async function onCallbackQuery(q) {
             : btn
         )
       );
-      anyLeft = keyboard.some((row) => row.some((btn) => btn.callback_data !== "noop"));
+      anyLeft = keyboard.some((row) => row.some((btn) => btn.callback_data && btn.callback_data.startsWith("done:")));
       try {
         await bot.editMessageReplyMarkup(
           { inline_keyboard: keyboard },
@@ -253,7 +369,7 @@ async function onCallbackQuery(q) {
     } catch (_) {
       /* ignore */
     }
-    await alertAdmin(`Falló un botón "Hecho" (${q.from.first_name || q.from.id}): ${err.message}`);
+    await alertAdmin(`Falló un botón (${q.from.first_name || q.from.id}): ${err.message}`);
   }
 }
 
@@ -347,6 +463,8 @@ bot.on("message", async (msg) => {
           msg.chat.id,
           `No pude procesar ese mensaje, pero ya le avisé a ${ASSISTANT_NAME}. No hace falta que lo repitas.`
         );
+        // The audio did arrive, even if we couldn't process it: keep the 8:15 check quiet.
+        sheets.audioReceived([], { silent: true }).catch(() => {});
         await alertAdmin(`Falló un mensaje de ${senderName(msg)}: ${truncate(err.message, 500)}`, msg);
       }
     } catch (_) {

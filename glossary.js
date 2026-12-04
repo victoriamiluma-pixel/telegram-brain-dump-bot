@@ -7,7 +7,7 @@ const sheets = require("./sheets");
 const TTL_MS = 10 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 60 * 1000;
 
-let cache = { items: [], expires: 0 };
+let cache = { items: [], equipo: [], expires: 0 };
 
 function normalize(rows) {
   if (!Array.isArray(rows)) return [];
@@ -27,16 +27,37 @@ function normalize(rows) {
     .filter((r) => r.term);
 }
 
-async function getGlossary() {
-  if (Date.now() < cache.expires) return cache.items;
+// The "Equipo" tab (names + the nicknames Mati uses) comes in the same response.
+function normalizeTeam(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .map((r) => ({
+      nombre: String((r && r.nombre) || "").trim(),
+      alias: Array.isArray(r && r.alias) ? r.alias.map((a) => String(a).trim()).filter(Boolean) : [],
+    }))
+    .filter((r) => r.nombre);
+}
+
+async function refresh() {
+  if (Date.now() < cache.expires) return;
   try {
     const res = await sheets.getGlossary();
-    cache = { items: normalize(res.items), expires: Date.now() + TTL_MS };
+    cache = { items: normalize(res.items), equipo: normalizeTeam(res.equipo), expires: Date.now() + TTL_MS };
   } catch (err) {
     console.warn("Could not load glossary (continuing without a fresh one):", err.message);
-    cache = { items: cache.items, expires: Date.now() + RETRY_AFTER_FAILURE_MS };
+    cache = { items: cache.items, equipo: cache.equipo, expires: Date.now() + RETRY_AFTER_FAILURE_MS };
   }
+}
+
+async function getGlossary() {
+  await refresh();
   return cache.items;
+}
+
+/** Team members with their aliases, as written in the "Equipo" tab ([] if unavailable). */
+async function getTeam() {
+  await refresh();
+  return cache.equipo;
 }
 
 // Whisper reads a short "prompt" to bias spelling of names it would otherwise mishear.
@@ -91,4 +112,4 @@ function glossaryBlock(items, maxChars = 7000) {
   return lines.join("\n");
 }
 
-module.exports = { getGlossary, whisperPrompt, glossaryBlock, normalize };
+module.exports = { getGlossary, getTeam, whisperPrompt, glossaryBlock, normalize, normalizeTeam };

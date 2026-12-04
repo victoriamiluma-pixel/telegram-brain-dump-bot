@@ -70,14 +70,114 @@ function todayInArgentina(now = new Date()) {
 
 const AMBITOS = ["Miluma", "Personal"];
 
+// Closed list of areas (same values as the dropdown in the sheet) and who usually handles each one.
+const AREAS = [
+  "Ventas / Viveros",
+  "Logística",
+  "Administración",
+  "Finanzas",
+  "RRHH",
+  "Proveedores y materias primas",
+  "Producción",
+  "Organización de planta",
+  "Personal",
+];
+const AREA_DEFAULT_PERSON = {
+  "Ventas / Viveros": "Mónica",
+  "Logística": "Mauricio",
+  "Administración": "Vicky",
+  "Finanzas": "Juan",
+  "RRHH": "Mili",
+  "Proveedores y materias primas": "Mili",
+  "Producción": "Marce",
+  "Organización de planta": "Facundo",
+  "Personal": "",
+};
+
+// Fallback if the "Equipo" tab can't be read. Names must match the "Ver con" dropdown.
+const DEFAULT_TEAM = [
+  { nombre: "Vicky", alias: ["Victoria"] },
+  { nombre: "Mónica", alias: [] },
+  { nombre: "Mauricio", alias: [] },
+  { nombre: "Juan", alias: [] },
+  { nombre: "Mili", alias: [] },
+  { nombre: "Marce", alias: ["Marcelo"] },
+  { nombre: "Rodrigo", alias: [] },
+  { nombre: "Facundo", alias: [] },
+  { nombre: "Raúl", alias: ["papá", "mi papá", "Raul"] },
+];
+
+function norm(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+// Sheet team first (so the assistant can add nicknames), defaults fill any gap.
+function mergeTeam(equipo = []) {
+  const byKey = new Map();
+  for (const p of DEFAULT_TEAM) byKey.set(norm(p.nombre), { nombre: p.nombre, alias: [...p.alias] });
+  for (const p of equipo || []) {
+    if (!p || !p.nombre) continue;
+    const k = norm(p.nombre);
+    const cur = byKey.get(k) || { nombre: p.nombre, alias: [] };
+    cur.nombre = p.nombre;
+    cur.alias = [...new Set([...(cur.alias || []), ...(p.alias || [])])];
+    byKey.set(k, cur);
+  }
+  return [...byKey.values()];
+}
+
+/** "Mónica", "monica", "mi papá", "Marcelo" -> the exact name used in the sheet, or "" if it is not a team member. */
+function matchPerson(raw, team) {
+  const k = norm(raw).replace(/^(a|con|de|para)\s+/, "");
+  if (!k) return "";
+  for (const p of team) {
+    if (norm(p.nombre) === k) return p.nombre;
+    if ((p.alias || []).some((a) => norm(a) === k)) return p.nombre;
+  }
+  return "";
+}
+
+/**
+ * Who should the task be seen with? Someone named in the audio wins over the area default.
+ * Personal tasks have nobody by default.
+ */
+function resolveVerCon(personRaw, area, team) {
+  const named = matchPerson(personRaw, team);
+  if (named) return named;
+  const def = AREA_DEFAULT_PERSON[area] || "";
+  return def ? matchPerson(def, team) || def : "";
+}
+
+function addDays(iso, n) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + n));
+  return dt.toISOString().slice(0, 10);
+}
+
+function tomorrowInArgentina(now = new Date()) {
+  return addDays(todayInArgentina(now).iso, 1);
+}
+
+function teamBlock(team) {
+  return team
+    .map((p) => `- ${p.nombre}` + (p.alias.length ? ` (he may also say: ${p.alias.join(", ")})` : ""))
+    .join("\n");
+}
+
 /**
  * Turn a rambling voice-memo transcript into a clean list of tasks.
  * @param {string} transcript
- * @returns {Promise<Array<{title: string, ambito: "Miluma"|"Personal", due_date: string|null}>>}
+ * @returns {Promise<Array<{title: string, ambito: "Miluma"|"Personal", due_date: string|null, area: string, ver_con: string, tipo: "Tarea"|"Checklist"}>>}
  */
-async function extractTasks(transcript, glossary = []) {
+async function extractTasks(transcript, glossary = [], equipo = []) {
   const today = todayInArgentina();
+  const tomorrow = addDays(today.iso, 1);
   const names = glossaryBlock(glossary);
+  const team = mergeTeam(equipo);
 
   const completion = await groq.chat.completions.create({
     model: "openai/gpt-oss-120b",
@@ -110,8 +210,20 @@ async function extractTasks(transcript, glossary = []) {
           "- due_date: ONLY when he explicitly gives a day or deadline ('hoy', 'mañana', 'el viernes', 'antes del 15', 'el 3 de diciembre'). " +
           "Resolve it to YYYY-MM-DD. Do NOT infer a date from urgency words like 'urgente' or vague phrases like 'esta semana' or 'cuando puedas' (use null). " +
           `Today is ${today.weekday} ${today.iso} (Argentina time); a weekday name means its next occurrence after today.\n` +
+          `- area: for Miluma tasks pick exactly one of: ${AREAS.filter((a) => a !== "Personal").join(" | ")}. ` +
+          "Guide: Ventas / Viveros = selling, clients, stores, nurseries; Logística = transport, deliveries, trucks, dispatch; " +
+          "Administración = paperwork, office, purchases orders admin, contracts; Finanzas = payments, collections, banks, taxes, budgets; " +
+          "RRHH = employees, hiring, payroll, absences, medical exams of staff; Proveedores y materias primas = suppliers and raw materials (tierra, turba, perlita, resaca, packaging); " +
+          "Producción = production, plant output, quality; Organización de planta = plant layout, maintenance, warehouse organization. " +
+          "For Personal tasks use \"Personal\". If none fits, use null.\n" +
+          "- person: ONLY if he explicitly names a TEAM member who should do it or with whom it must be seen or talked ('decile a Mónica', 'hablá con Mauricio', 'que lo vea Juan'). " +
+          "Write the name as he said it. A client, supplier or a person who is not in the team list is NOT a team member (use null). Do not guess from the topic. Team:\n" +
+          teamBlock(team) + "\n" +
+          "- type: 'Checklist' when it is something physical he must carry, bring or have ready tomorrow (backpack, documents, a laptop, samples, a contract to bring: " +
+          "'mañana tengo que llevar...', 'acordate de llevar...', 'tengo que tener listo el pendrive'). Everything else is 'Tarea'. " +
+          `For a Checklist with no other day mentioned, due_date is tomorrow (${tomorrow}).\n` +
           "- If there are no actionable tasks at all, return an empty tasks array.\n" +
-          'Respond ONLY with JSON of the shape: {"tasks": [{"title": "...", "scope": "Miluma or Personal", "due_date": "YYYY-MM-DD or null"}]}',
+          'Respond ONLY with JSON of the shape: {"tasks": [{"title": "...", "scope": "Miluma or Personal", "area": "one of the areas or null", "person": "name or null", "type": "Tarea or Checklist", "due_date": "YYYY-MM-DD or null"}]}',
       },
       {
         role: "user",
@@ -134,11 +246,39 @@ async function extractTasks(transcript, glossary = []) {
 
   return parsed.tasks
     .filter((t) => t && t.title && String(t.title).trim().length > 0)
-    .map((t) => ({
-      title: String(t.title).trim().slice(0, 300),
-      ambito: AMBITOS.includes(t.scope) ? t.scope : "Miluma",
-      due_date: t.due_date && /^\d{4}-\d{2}-\d{2}$/.test(t.due_date) ? t.due_date : null,
-    }));
+    .map((t) => {
+      const ambito = AMBITOS.includes(t.scope) ? t.scope : "Miluma";
+      const tipo = String(t.type || "").toLowerCase() === "checklist" ? "Checklist" : "Tarea";
+      let due = t.due_date && /^\d{4}-\d{2}-\d{2}$/.test(t.due_date) ? t.due_date : null;
+      if (tipo === "Checklist" && !due) due = tomorrow;
+
+      // Area: Personal scope always goes to "Personal"; otherwise only values from the closed list.
+      let area = AREAS.includes(t.area) ? t.area : "";
+      if (ambito === "Personal") area = "Personal";
+      else if (area === "Personal") area = "";
+
+      // Checklists are things to carry: no area and nobody to "see it with".
+      if (tipo === "Checklist") {
+        return { title: String(t.title).trim().slice(0, 300), ambito, due_date: due, area: "", ver_con: "", tipo };
+      }
+      return {
+        title: String(t.title).trim().slice(0, 300),
+        ambito,
+        due_date: due,
+        area,
+        ver_con: resolveVerCon(t.person, area, team),
+        tipo,
+      };
+    });
 }
 
-module.exports = { transcribeAudio, extractTasks, todayInArgentina };
+module.exports = {
+  transcribeAudio,
+  extractTasks,
+  todayInArgentina,
+  tomorrowInArgentina,
+  resolveVerCon,
+  matchPerson,
+  mergeTeam,
+  AREAS,
+};

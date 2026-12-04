@@ -39,7 +39,7 @@ async function call(action, payload = {}, { retries = 0, timeout = 45000 } = {})
 
 /**
  * Add one row per task. Not retried automatically (a retry could duplicate rows).
- * @param {Array<{title: string, ambito: string, due_date: string|null}>} tasks
+ * @param {Array<{title: string, ambito: string, due_date: string|null, area?: string, ver_con?: string, tipo?: string}>} tasks
  * @param {string} transcript full transcription of the audio
  */
 function appendTasks(tasks, transcript) {
@@ -48,6 +48,9 @@ function appendTasks(tasks, transcript) {
     tasks: tasks.map((t) => ({
       tarea: t.title,
       ambito: t.ambito,
+      area: t.area || "",
+      ver_con: t.ver_con || "",
+      tipo: t.tipo === "Checklist" ? "Checklist" : "Tarea",
       fecha_limite: t.due_date || "",
     })),
   });
@@ -73,4 +76,23 @@ function getGlossary() {
   return call("glossary", {}, { retries: 0, timeout: 12000 });
 }
 
-module.exports = { appendTasks, markDone, markByNumber, listPending, getGlossary };
+/**
+ * Mati's audio arrived: the script remembers it (so the 8:15 check stays quiet) and tells Vicky
+ * about the new and overdue tasks. `ids` are the IDs returned by appendTasks.
+ * Not retried: a retry would send Vicky the message twice.
+ */
+function audioReceived(ids = [], { silent = false } = {}) {
+  return call("audio_recibido", { ids, silencioso: silent }, { retries: 0, timeout: 30000 });
+}
+
+/** "Listo, enviar": plan to Mati, one notice per team member and "Lo tuyo" to Vicky. Not retried (would resend messages). */
+function sendPlan() {
+  return call("enviar_plan", {}, { retries: 0, timeout: 60000 });
+}
+
+/** "Avisado" button: ticks the Avisado column for the tasks included in the last notice to that person. */
+function markNotified(clave) {
+  return call("marcar_avisado", { clave }, { retries: 1 });
+}
+
+module.exports = { appendTasks, markDone, markByNumber, listPending, getGlossary, audioReceived, sendPlan, markNotified };
