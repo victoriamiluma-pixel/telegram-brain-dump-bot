@@ -104,6 +104,22 @@ function senderName(msg) {
 
 const bot = new TelegramBot(TELEGRAM_BOT_TOKEN);
 
+// Render's free instance sometimes can't reach Telegram for a few seconds (ETIMEDOUT / ENETUNREACH).
+// Retry a couple of times before giving up, so Mati doesn't have to resend the audio.
+async function withRetry(fn, { attempts = 3, delayMs = 2000 } = {}) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      console.warn(`Attempt ${i}/${attempts} failed: ${err.message}`);
+      if (i < attempts) await new Promise((r) => setTimeout(r, delayMs * i));
+    }
+  }
+  throw lastErr;
+}
+
 async function alertAdmin(text, forwardFrom) {
   if (!ADMIN_ID) return;
   try {
@@ -423,8 +439,10 @@ bot.on("message", async (msg) => {
       await bot.sendChatAction(msg.chat.id, "typing");
 
       const glossaryPromise = getGlossary(); // loads in parallel with the download
-      const fileLink = await bot.getFileLink(audio.file_id);
-      const response = await axios.get(fileLink, { responseType: "arraybuffer" });
+      const response = await withRetry(async () => {
+        const fileLink = await bot.getFileLink(audio.file_id);
+        return axios.get(fileLink, { responseType: "arraybuffer", timeout: 30000 });
+      });
       const ext = extFromMime(audio.mime_type);
       const tmpPath = path.join(os.tmpdir(), `braindump-${crypto.randomUUID()}.${ext}`);
       fs.writeFileSync(tmpPath, Buffer.from(response.data));
@@ -524,4 +542,4 @@ const server = app.listen(PORT, async () => {
   }
 });
 
-module.exports = { app, server, LISTO_RE };
+module.exports = { app, server, LISTO_RE, withRetry };
